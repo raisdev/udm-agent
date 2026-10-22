@@ -1,6 +1,6 @@
 # udm-agent
 
-Tools for AI assistants to work with the research administration data: an MCP server and a set of skills that let any MCP-capable AI assistant (Claude, ChatGPT, or others) answer questions about research administration data. The data is exposed through the AI4RA [Unified Data Model (UDM)](https://github.com/ui-insight/AI4RA-UDM).
+Tools for AI assistants to work with research administration data: an MCP server and a set of skills that let any MCP-capable AI assistant (Claude, ChatGPT, or others) answer questions about research administration data. The data is exposed through the AI4RA [Unified Data Model (UDM)](https://github.com/ui-insight/AI4RA-UDM).
 
 This repo does not include its own agent or chat interface. Users bring the assistant they already use, and this project provides the two pieces that assistant needs to work well with research administration data: a standard way to reach the data (the MCP server) and the domain knowledge to use it correctly (the skills).
 
