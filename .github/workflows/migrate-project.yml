@@ -1,0 +1,119 @@
+name: Migrate personal project to org project
+
+# Manual one-click migration. Requires repo secret PROJECT_TOKEN:
+# a classic PAT with `project` + `read:org` scopes, from an org owner
+# (or someone who can edit the destination project).
+on:
+  workflow_dispatch:
+    inputs:
+      source_owner:
+        description: "Collaborator username (owner of source project)"
+        required: true
+      source_number:
+        description: "Source project number"
+        required: true
+      dest_owner:
+        description: "Org name (owner of destination project)"
+        required: true
+      dest_number:
+        description: "Destination project number (the copied one)"
+        required: true
+      dry_run:
+        description: "Dry run (print only, change nothing)"
+        type: boolean
+        default: true
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+      SRC_OWNER: ${{ inputs.source_owner }}
+      SRC_NUM: ${{ inputs.source_number }}
+      DST_OWNER: ${{ inputs.dest_owner }}
+      DST_NUM: ${{ inputs.dest_number }}
+      DRY: ${{ inputs.dry_run }}
+    steps:
+      - name: Migrate
+        shell: bash
+        run: |
+          set -uo pipefail
+          run() { if [ "$DRY" = "true" ]; then echo "[dry-run] $*"; else "$@"; fi; }
+
+          gh project item-list "$SRC_NUM" --owner "$SRC_OWNER" --limit 1000 --format json > src.json
+          gh project field-list "$SRC_NUM" --owner "$SRC_OWNER" --limit 100 --format json > srcf.json
+          DST_ID=$(gh project view "$DST_NUM" --owner "$DST_OWNER" --format json --jq .id)
+          echo "Source items: $(jq '.items|length' src.json)"
+
+          # 1. Ensure custom fields exist in destination
+          gh project field-list "$DST_NUM" --owner "$DST_OWNER" --limit 100 --format json > dstf.json
+          jq -c '.fields[]|select(.type=="ProjectV2Field" or .type=="ProjectV2SingleSelectField")' srcf.json |
+          while read -r f; do
+            name=$(jq -r .name <<<"$f")
+            case "$name" in Title|Assignees|Labels|Milestone|Repository|Reviewers|"Linked pull requests"|"Parent issue"|"Sub-issues progress") continue;; esac
+            if jq -e --arg n "$name" '.fields[]|select(.name==$n)' dstf.json >/dev/null; then continue; fi
+            if [ "$(jq -r .type <<<"$f")" = "ProjectV2SingleSelectField" ]; then
+              opts=$(jq -r '[.options[].name]|join(",")' <<<"$f")
+              run gh project field-create "$DST_NUM" --owner "$DST_OWNER" --name "$name" --data-type SINGLE_SELECT --single-select-options "$opts"
+            else
+              # data type unknown from field-list; infer from values
+              v=$(jq -r --arg n "$(echo "$name" | tr A-Z a-z)" '[.items[]|to_entries[]|select((.key|ascii_downcase)==$n)|.value][0]//""' src.json)
+              if [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then t=DATE
+              elif [[ "$v" =~ ^-?[0-9.]+$ ]]; then t=NUMBER; else t=TEXT; fi
+              run gh project field-create "$DST_NUM" --owner "$DST_OWNER" --name "$name" --data-type "$t"
+            fi
+          done
+          gh project field-list "$DST_NUM" --owner "$DST_OWNER" --limit 100 --format json > dstf.json
+          echo "Source iteration fields need manual creation if missing (API cannot create iterations):"
+          jq -r '.fields[]|select(.type=="ProjectV2IterationField")|.name' srcf.json
+
+          # 2. Add items + set values
+          setval() { # item_id field_name value
+            local item="$1" fname="$2" val="$3" fld fid ftype
+            fld=$(jq -c --arg n "$fname" '[.fields[]|select((.name|ascii_downcase)==($n|ascii_downcase))][0]//empty' dstf.json)
+            [ -z "$fld" ] && return
+            fid=$(jq -r .id <<<"$fld"); ftype=$(jq -r .type <<<"$fld")
+            case "$ftype" in
+              ProjectV2SingleSelectField)
+                oid=$(jq -r --arg v "$val" '.options[]|select(.name==$v)|.id' <<<"$fld")
+                [ -z "$oid" ] && { echo "  ! option '$val' missing for '$fname'"; return; }
+                run gh project item-edit --id "$item" --project-id "$DST_ID" --field-id "$fid" --single-select-option-id "$oid" >/dev/null;;
+              ProjectV2IterationField)
+                iid=$(jq -r --arg v "$val" '.configuration.iterations[]?|select(.title==$v)|.id' <<<"$fld")
+                [ -z "$iid" ] && { echo "  ! iteration '$val' missing for '$fname'"; return; }
+                run gh project item-edit --id "$item" --project-id "$DST_ID" --field-id "$fid" --iteration-id "$iid" >/dev/null;;
+              ProjectV2Field)
+                if [[ "$val" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+                  run gh project item-edit --id "$item" --project-id "$DST_ID" --field-id "$fid" --date "$val" >/dev/null
+                elif [[ "$val" =~ ^-?[0-9.]+$ ]]; then
+                  run gh project item-edit --id "$item" --project-id "$DST_ID" --field-id "$fid" --number "$val" >/dev/null
+                else
+                  run gh project item-edit --id "$item" --project-id "$DST_ID" --field-id "$fid" --text "$val" >/dev/null
+                fi;;
+            esac
+          }
+
+          SKIP='^(id|content|title|labels|assignees|repository|milestone|reviewers|linked pull requests|parent issue|sub-issues progress)$'
+          jq -c '.items[]' src.json | while read -r it; do
+            type=$(jq -r '.content.type' <<<"$it")
+            title=$(jq -r '.content.title // .title' <<<"$it")
+            url=$(jq -r '.content.url // empty' <<<"$it")
+            echo "== $type: $title"
+            if [ "$type" = "DraftIssue" ]; then
+              body=$(jq -r '.content.body // ""' <<<"$it")
+              [ "$DRY" = "true" ] && { echo "[dry-run] create draft: $title"; continue; }
+              new=$(gh project item-create "$DST_NUM" --owner "$DST_OWNER" --title "$title" --body "$body" --format json --jq .id)
+            else
+              [ -z "$url" ] && { echo "  ! no url, skipping"; continue; }
+              [ "$DRY" = "true" ] && { echo "[dry-run] add $url"; new=DRY; } || \
+                new=$(gh project item-add "$DST_NUM" --owner "$DST_OWNER" --url "$url" --format json --jq .id)
+            fi
+            [ -z "$new" ] && { echo "  ! add failed"; continue; }
+            jq -r 'to_entries[]|[.key,(.value|tostring)]|@tsv' <<<"$it" | while IFS=$'\t' read -r k v; do
+              kl=$(echo "$k" | tr A-Z a-z)
+              [[ "$kl" =~ $SKIP ]] && continue
+              [ -z "$v" ] || [ "$v" = "null" ] && continue
+              setval "$new" "$k" "$v"
+            done
+          done
+          echo "Done. Verify counts, then link the project to the repo (Repo > Projects > Link a project)."
